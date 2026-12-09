@@ -7,6 +7,7 @@
 <meta name="theme-color" content="#0d8282">
 <link rel="manifest" href="manifest.json">
 <link rel="apple-touch-icon" href="icon-180.png">
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: Arial, Helvetica, sans-serif; background: #eef4f4; color: #222; }
@@ -47,6 +48,16 @@ td.num, th.num { text-align: right; }
 .hidden { display: none; }
 .msgbox { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px; white-space: pre-wrap; font-size: 14px; margin-top: 12px; }
 @media (max-width: 640px) { .grid2 { grid-template-columns: 1fr; } }
+#printArea h2 { text-align: center; }
+#printArea .rep-head { text-align: center; font-size: 13px; line-height: 1.6; border-bottom: 2px solid #0d8282; padding-bottom: 8px; margin-bottom: 10px; }
+#printArea table { width: 100%; border-collapse: collapse; font-size: 14px; }
+#printArea th { background: #0d8282; color: #fff; padding: 8px; }
+#printArea td { padding: 8px; border-bottom: 1px solid #ccc; }
+#printArea .rep-total { text-align: right; font-size: 18px; font-weight: bold; color: #0d8282; margin-top: 10px; }
+.print-photos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 12px; }
+.print-photos figure { border: 1px solid #ccc; border-radius: 8px; padding: 6px; }
+.print-photos img { width: 100%; border-radius: 6px; }
+.print-photos figcaption { font-size: 12px; text-align: center; margin-top: 4px; }
 @media print {
   body * { visibility: hidden; }
   #printArea, #printArea * { visibility: visible; }
@@ -173,7 +184,8 @@ function renderSteps(){
   box.innerHTML = steps.map(function(s, i){
     return '<div class="step"><div class="grid2"><div><label>Máquina</label><select onchange="steps[' + i + '].machine=this.value;calcSteps()">' + machineOptions(s.machine) + '</select></div>' +
     '<div><label>Leitura da bomba (litros)</label><input type="number" step="0.1" value="' + s.reading + '" placeholder="Ex.: 95,9" oninput="steps[' + i + '].reading=this.value;calcSteps()"></div></div>' +
-    '<label>Foto do marcador (opcional)</label><input type="file" accept="image/*" onchange="photoStep(event,' + i + ')">' +
+    '<label>Foto do marcador ou da nota (lê os litros sozinha)</label><input type="file" accept="image/*" onchange="photoStep(event,' + i + ')">' +
+    '<div style="font-size:12px;color:#0d8282;margin-top:4px" id="ocr-' + i + '"></div>' +
     (s.photo ? '<img src="' + s.photo + '">' : "") +
     '<div style="margin-top:8px"><span class="litros" id="litros-' + i + '"></span> <button class="btn btn-ghost" style="margin:0;padding:6px 10px;font-size:12px" onclick="steps.splice(' + i + ',1);renderSteps()">Remover</button></div></div>';
   }).join("");
@@ -191,10 +203,35 @@ function photoStep(ev, i){
       cv.getContext("2d").drawImage(img, 0, 0, w, h);
       steps[i].photo = cv.toDataURL("image/jpeg", 0.8);
       renderSteps();
+      ocrReading(cv, i);
     };
     img.src = r.result;
   };
   r.readAsDataURL(f);
+}
+function ocrReading(canvas, i){
+  var statusEl = document.getElementById("ocr-" + i);
+  if(!window.Tesseract){ if(statusEl) statusEl.textContent = "Leitura automática indisponível sem internet — digite a leitura."; return; }
+  if(statusEl) statusEl.textContent = "Lendo os litros da foto...";
+  Tesseract.recognize(canvas, "por", { tessedit_char_whitelist: "0123456789,." }).then(function(res){
+    var text = (res.data.text || "").replace(/\s+/g, " ");
+    var nums = text.match(/\d{1,4}[,.]\d/g) || [];
+    var best = null;
+    nums.forEach(function(n){
+      var v = parseFloat(n.replace(",", "."));
+      if(v > 0 && v < 10000 && (best === null || v > best)) best = v;
+    });
+    var el = document.getElementById("ocr-" + i);
+    if(best !== null){
+      steps[i].reading = String(best).replace(".", ",");
+      renderSteps();
+      var el2 = document.getElementById("ocr-" + i);
+      if(el2) el2.textContent = "Lido da foto: " + fmtL(best) + " litros — confira e corrija se precisar.";
+    } else if(el){ el.textContent = "Não consegui ler os litros da foto — digite a leitura."; }
+  }).catch(function(){
+    var el = document.getElementById("ocr-" + i);
+    if(el) el.textContent = "Não consegui ler os litros da foto — digite a leitura.";
+  });
 }
 function calcSteps(){
   var prev = parseFloat(document.getElementById("aInicial").value.replace(",", ".")) || 0;
@@ -246,11 +283,12 @@ function shareReport(){
 function printReport(){
   var d = readDay();
   if(!d.items.length){ alert("Coloque ao menos uma leitura da bomba."); return; }
-  document.getElementById("printMeta").textContent = "Data: " + fmtDate(d.data) + " • Local: " + d.local + " • " + d.combustivel;
+  document.getElementById("printMeta").innerHTML = "<div class='rep-head'><b>REP Engenharia e Serviços Ltda</b><br>Data: " + fmtDate(d.data) + " • Local: " + esc(d.local) + "<br>" + esc(d.combustivel) + "</div>";
   document.getElementById("printTable").innerHTML = '<table><tr><th>Máquina</th><th class="num">Leitura da bomba</th><th class="num">Litros</th></tr>' +
     d.items.map(function(it){ return "<tr><td>" + esc(it.machine) + "</td><td class='num'>" + fmtL(it.leitura) + " L</td><td class='num'>" + fmtL(it.litros) + " L</td></tr>"; }).join("") +
-    "</table><div class='total'>TOTAL: " + fmtL(d.total) + " litros</div>";
-  document.getElementById("printPhotos").innerHTML = d.items.filter(function(it){ return it.photo; }).map(function(it){ return "<p style='margin-top:10px'><b>" + esc(it.machine) + "</b><br><img src='" + it.photo + "' style='max-width:100%'></p>"; }).join("");
+    "</table><div class='rep-total'>TOTAL: " + fmtL(d.total) + " litros</div>";
+  var photos = d.items.filter(function(it){ return it.photo; });
+  document.getElementById("printPhotos").innerHTML = photos.length ? "<div class='print-photos'>" + photos.map(function(it){ return "<figure><img src='" + it.photo + "'><figcaption>" + esc(it.machine) + " — " + fmtL(it.litros) + " litros</figcaption></figure>"; }).join("") + "</div>" : "";
   document.getElementById("printArea").classList.remove("hidden");
   window.print();
   document.getElementById("printArea").classList.add("hidden");
