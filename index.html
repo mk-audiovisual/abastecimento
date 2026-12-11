@@ -169,7 +169,10 @@ function lsGet(k){ try { var v = localStorage.getItem(k); return v ? JSON.parse(
 function lsSet(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e){} }
 function lsDel(k){ try { localStorage.removeItem(k); } catch(e){} }
 function show(id){ ["mk-gate-check","mk-gate-locked","mk-gate-login","mk-gate-forgot"].forEach(function(x){ var el = $(x); if(el) el.style.display = (x === id) ? "" : "none"; }); }
-function liberar(){ var g = $("mk-gate"); if(g) g.style.display = "none"; }
+function liberar(){
+  var g = $("mk-gate"); if(g) g.style.display = "none";
+  aplicarAbas(sessaoValida() ? lsGet(SES_KEY) : null);
+}
 function headers(){ return { "apikey": SB_KEY, "Authorization": "Bearer " + SB_KEY, "Content-Type": "application/json" }; }
 function fetchTimeout(url, opts, ms){
   var c = (typeof AbortController !== "undefined") ? new AbortController() : null;
@@ -191,6 +194,53 @@ function temSistema(sistemas, codigo){
   if(!sistemas) return false;
   return String(sistemas).split(",").map(function(s){ return s.trim(); }).indexOf(codigo) !== -1;
 }
+/* ADMINISTRADOR MESTRE: admin===true na tabela logins OU login claudinho
+   entra em qualquer sistema, independente da lista sistemas (a senha
+   continua obrigatoria e o login precisa estar ativo). */
+function ehAdminRegistro(registro, login){
+  if(registro && registro.admin === true) return true;
+  var l = String(login || (registro && registro.login) || "").trim().toLowerCase();
+  return l === "claudinho";
+}
+function abasDoRegistro(registro){
+  if(!registro || registro.abas == null) return null;
+  var a = registro.abas;
+  if(typeof a === "string"){ try { a = JSON.parse(a); } catch(e){ return null; } }
+  if(!a || typeof a !== "object") return null;
+  var lista = a[APP];
+  if(!Array.isArray(lista) || !lista.length) return null;
+  return lista.map(function(x){ return String(x); });
+}
+var ABAS_TODAS = ["abast", "pedido", "hist", "cfg"];
+function aplicarAbas(sessao){
+  /* Admin ve todas as abas: a restricao abas["abastecimento"] nao se
+     aplica a ele. Sem restricao conhecida, todo mundo ve todas. */
+  var admin = !!(sessao && (sessao.admin === true || String(sessao.login || "").trim().toLowerCase() === "claudinho"));
+  var lista = (!sessao || admin || !Array.isArray(sessao.abas)) ? null : sessao.abas;
+  var liberadas = lista ? lista.filter(function(t){ return ABAS_TODAS.indexOf(t) !== -1; }) : null;
+  if(!liberadas || !liberadas.length) liberadas = ABAS_TODAS.slice();
+  ABAS_TODAS.forEach(function(k){
+    var b = $("tab" + k[0].toUpperCase() + k.slice(1));
+    if(b) b.style.display = (liberadas.indexOf(k) !== -1) ? "" : "none";
+  });
+  if(liberadas.indexOf("abast") === -1 && typeof window.showTab === "function"){
+    try { window.showTab(liberadas[0]); } catch(e){}
+  }
+}
+/* Select em logins pedindo admin (e abas); se a coluna ainda nao existir
+   no banco (erro HTTP), cai automaticamente para o select sem ela.
+   Sem internet a promessa rejeita e quem chamou usa o cache offline. */
+function buscarLogins(urlBase, selects){
+  function tentar(i){
+    return fetchTimeout(urlBase + "&select=" + selects[i], { headers: headers() }, 5000)
+      .then(function(r){
+        if(r.ok) return r.json();
+        if(i + 1 < selects.length) return tentar(i + 1);
+        throw new Error("http " + r.status);
+      });
+  }
+  return tentar(0);
+}
 function sessaoValida(){
   var s = lsGet(SES_KEY);
   return !!(s && s.nome && s.exp && Date.now() < s.exp);
@@ -208,10 +258,10 @@ function registrarFalha(){
   lsSet(BLOQ_KEY, b);
   return bloqueioAtivo();
 }
-function validarLogin(registro, senhaHash){
+function validarLogin(registro, senhaHash, login){
   if(!registro) return false;
   if(registro.ativo !== true) return false;
-  if(!temSistema(registro.sistemas, APP)) return false;
+  if(!ehAdminRegistro(registro, login) && !temSistema(registro.sistemas, APP)) return false;
   return String(registro.senha_hash || "") === String(senhaHash || "");
 }
 function entrar(){
@@ -225,25 +275,27 @@ function entrar(){
   btn.disabled = true; btn.textContent = "Entrando...";
   errEl.textContent = "";
   sha256hex(login + "|" + senha).then(function(hash){
-    return fetchTimeout(SB_URL + "/rest/v1/logins?login=eq." + encodeURIComponent(login) + "&select=senha_hash,sistemas,ativo,nome", { headers: headers() }, 5000)
-      .then(function(r){ if(!r.ok) throw new Error("http " + r.status); return r.json(); })
+    return buscarLogins(SB_URL + "/rest/v1/logins?login=eq." + encodeURIComponent(login),
+        ["login,senha_hash,sistemas,ativo,nome,admin,abas",
+         "login,senha_hash,sistemas,ativo,nome,admin",
+         "login,senha_hash,sistemas,ativo,nome"])
       .then(function(rows){
         var reg = (rows && rows[0]) || null;
-        if(validarLogin(reg, hash)){ return { ok: true, nome: reg.nome }; }
+        if(validarLogin(reg, hash, login)){ return { ok: true, nome: reg.nome, admin: ehAdminRegistro(reg, login), abas: abasDoRegistro(reg) }; }
         return { ok: false };
       })
       .catch(function(){
         var cache = lsGet(LOGINS_KEY) || [];
         var reg2 = null;
         for(var i = 0; i < cache.length; i++){ if(cache[i].login === login){ reg2 = cache[i]; break; } }
-        if(reg2 && validarLogin(reg2, hash)){ return { ok: true, nome: reg2.nome, offline: true }; }
+        if(reg2 && validarLogin(reg2, hash, login)){ return { ok: true, nome: reg2.nome, admin: ehAdminRegistro(reg2, login), abas: abasDoRegistro(reg2), offline: true }; }
         if(!reg2){ throw new Error("sem-conexao"); }
         return { ok: false };
       });
   }).then(function(res){
     btn.disabled = false; btn.textContent = "Entrar";
     if(res && res.ok){
-      lsSet(SES_KEY, { nome: res.nome, login: login, exp: Date.now() + SES_HORAS * 3600 * 1000 });
+      lsSet(SES_KEY, { nome: res.nome, login: login, admin: res.admin === true, abas: res.abas || null, exp: Date.now() + SES_HORAS * 3600 * 1000 });
       liberar();
     } else {
       var m = registrarFalha();
@@ -286,6 +338,12 @@ function pedirReset(){
     });
 }
 function main(){
+  if(document.readyState === "loading"){
+    document.addEventListener("DOMContentLoaded", function(){
+      var g = $("mk-gate");
+      if(g && g.style.display === "none") aplicarAbas(sessaoValida() ? lsGet(SES_KEY) : null);
+    });
+  }
   $("mk-gate-btn").addEventListener("click", entrar);
   $("mk-gate-user").addEventListener("keydown", function(e){ if(e.key === "Enter"){ $("mk-gate-pass").focus(); } });
   $("mk-gate-pass").addEventListener("keydown", function(e){ if(e.key === "Enter"){ entrar(); } });
@@ -306,10 +364,12 @@ function main(){
         return;
       }
       if(sessaoValida()){ liberar(); return; }
-      return fetchTimeout(SB_URL + "/rest/v1/logins?ativo=eq.true&select=login,senha_hash,sistemas,ativo,nome", { headers: headers() }, 5000)
-        .then(function(r){ if(!r.ok) throw new Error("http " + r.status); return r.json(); })
+      return buscarLogins(SB_URL + "/rest/v1/logins?ativo=eq.true",
+          ["login,senha_hash,sistemas,ativo,nome,admin,abas",
+           "login,senha_hash,sistemas,ativo,nome,admin",
+           "login,senha_hash,sistemas,ativo,nome"])
         .then(function(rows){
-          var lista = (rows || []).filter(function(x){ return temSistema(x.sistemas, APP); });
+          var lista = (rows || []).filter(function(x){ return temSistema(x.sistemas, APP) || ehAdminRegistro(x); });
           var temLogin = lista.length > 0;
           lsSet(TRAVA_KEY, { travado: false, temLogin: temLogin, ts: Date.now() });
           if(temLogin){ lsSet(LOGINS_KEY, lista); show("mk-gate-login"); }
