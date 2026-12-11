@@ -243,7 +243,7 @@ function entrar(){
   }).then(function(res){
     btn.disabled = false; btn.textContent = "Entrar";
     if(res && res.ok){
-      lsSet(SES_KEY, { nome: res.nome, exp: Date.now() + SES_HORAS * 3600 * 1000 });
+      lsSet(SES_KEY, { nome: res.nome, login: login, exp: Date.now() + SES_HORAS * 3600 * 1000 });
       liberar();
     } else {
       var m = registrarFalha();
@@ -389,7 +389,9 @@ try { main(); } catch(e){ try { liberar(); } catch(e2){} }
   </div>
 
   <div id="viewHist" class="card hidden">
+    <div id="abSbStatus" style="font-size:12px;color:var(--muted-2);margin-bottom:8px">Ainda não sincronizado com o banco de dados — salvo no aparelho.</div>
     <div class="row" style="margin-bottom:12px">
+      <button class="btn btn-ghost" onclick="if(window.__abSbCycle) window.__abSbCycle(true)">Sincronizar agora</button>
       <button class="btn btn-ghost" onclick="exportJson()">Exportar backup (JSON)</button>
       <button class="btn btn-ghost" onclick="document.getElementById('importFile').click()">Importar backup</button>
       <input type="file" id="importFile" accept=".json" class="hidden" onchange="importJson(event)">
@@ -621,6 +623,8 @@ function shareHist(id){
 }
 function deleteHist(id){
   if(!confirm("Excluir este abastecimento do histórico?")) return;
+  var d0 = hist.find(function(x){ return x.id === id; });
+  if(d0 && window.__abRegistrarExclusao){ window.__abRegistrarExclusao("abastecimentos", "ab_abastecimentos", String(d0.id), "abastecimento", fmtDate(d0.data) + " — " + fmtL(d0.total) + " litros"); }
   hist = hist.filter(function(x){ return x.id !== id; });
   persist(); renderHist();
 }
@@ -661,7 +665,13 @@ function saveCfg(){
   renderSteps();
 }
 // registro de 09/12/2026 já existente (sem fotos)
+// Marca que este aparelho começou vazio: a sincronização com o Supabase
+// (módulo no fim do arquivo) só envia os dados locais depois do primeiro
+// pull completo — sem essa marca, o registro criado aqui subiria para o
+// banco antes de saber o que já existe lá e poderia ressuscitar um
+// registro apagado em outro aparelho.
 if(!hist.length && !localStorage.getItem(KEY)){
+  try { localStorage.setItem("abastecimento_rep_seed_v1", "1"); } catch(e){}
   hist = [{
     id: 1, data: "2026-12-09", combustivel: "Óleo Diesel B S10",
     local: "Estrada Municipal Tenente José Couto, 724, Chácara Ipês, Caçapava/SP",
@@ -683,6 +693,541 @@ document.getElementById("countHist").textContent = hist.length;
 addStep();
 renderPedidoAlert();
 if("serviceWorker" in navigator){ navigator.serviceWorker.register("sw.js").catch(function(){}); }
+</script>
+<script>
+/* ==========================================================================
+   SINCRONIZAÇÃO COM O SUPABASE — Abastecimento (REP)
+   Padrão corrigido do Controle de Experiência (v14/v16/v17) e do Controle
+   de Refeições: o mesmo desenho, adaptado às coleções deste aplicativo
+   (abastecimentos + config; exclusões no registro compartilhado
+   exp_exclusoes). Tabelas: ab_abastecimentos, ab_config e exp_exclusoes
+   (ver schema-supabase.sql — as tabelas precisam existir no painel do
+   Supabase antes de publicar; sem elas, o aplicativo continua funcionando
+   só no aparelho e tenta de novo sozinho).
+
+   REGRAS QUE NÃO SE MEXEM SEM PENSAR:
+   - Aparelho em branco NUNCA apaga o banco (proteção localVazio): se a
+     lista local de uma coleção estiver vazia mas o mapa de sincronização
+     do aparelho tiver chaves, o aplicativo NÃO enfileira deletes —
+     descarta só o registro antigo e deixa o próximo pull baixar do banco
+     de novo. Foi um bug real no Controle de Experiência (um aparelho em
+     branco apagou o banco duas vezes).
+   - Aparelho novo NÃO envia nada antes do primeiro pull completo: o
+     registro de 09/12/2026 que o aplicativo cria sozinho na primeira
+     abertura (e as configurações padrão) só sobem para o banco depois
+     que o pull trouxer o que já existe lá — senão o registro criado
+     aqui ressuscitaria um registro apagado em outro aparelho.
+   - Exclusão intencional (botão Excluir no histórico): sai do banco e
+     fica registrada em exp_exclusoes (sistema "abastecimento", com
+     por_nome/por_login da sessão). O deleteHist() chama
+     __abRegistrarExclusao ANTES de tirar o item da lista — sem isso, a
+     proteção localVazio engoliria o DELETE quando a exclusão esvazia a
+     lista e o item "voltava" no próximo pull. As linhas de exp_exclusoes
+     com sistema "abastecimento" funcionam também como lápide: quando
+     chegam num aparelho, o abastecimento some da lista local dele.
+   - Remoção remota no pull: se um abastecimento que este aparelho já
+     tinha foi apagado do banco por outro aparelho, ele sai daqui também
+     — senão, ao editar a cópia velha, o upsert o ressuscitaria no banco.
+     Proteções: só depois de um ciclo completo bem-sucedido; só itens no
+     mapa e sem upsert pendente na outbox; nunca com o limite de 1000
+     linhas cheio; nunca o registro de exclusões (só-crescente) nem a
+     config (a lista de chaves é fixa, derivada do aplicativo); a remoção
+     é só local, sem enfileirar DELETE e sem gerar registro de exclusão.
+
+   A sincronização NUNCA pode quebrar o aplicativo: todo este bloco roda
+   dentro de um try/catch, cada requisição tem timeout curto (8s) e falha
+   só adia a próxima tentativa. Sem internet, os dados continuam salvos
+   neste aparelho e são enviados quando a conexão voltar (as mudanças são
+   enfileiradas mesmo offline).
+
+   O backup manual em JSON (Exportar/Importar) continua funcionando como
+   antes. A sincronização com o Supabase roda em paralelo e não depende
+   dele.
+
+   Ganchos: o aplicativo grava o histórico em persist() e a config em
+   saveCfg()/sendOrder()/importJson() — este módulo embrulha essas
+   funções para rodar onLocalChange() depois de cada gravação.
+   ========================================================================== */
+(function () {
+  try {
+    if (typeof hist === "undefined" || typeof cfg === "undefined" ||
+        typeof persist !== "function" || typeof renderHist !== "function") return;
+
+    var SB_URL = "https://pxgseazqbdsiqinrosio.supabase.co";
+    /* mesma chave pública anon já usada pela trava de login e pelo
+       rastreador de uso deste aplicativo (chave pública por desenho) */
+    var SB_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InB4Z3NlYXpxYmRzaXFpbnJvc2lvIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY5MTMwNzksImV4cCI6MjExMjQ4OTA3OX0.D00byY4-gl_cq_DErYjOj2E335kQTkjDSz4e8VXgTPo";
+    var META_KEY = "abastecimento-sb-meta-v1";
+    var OUTBOX_KEY = "abastecimento-sb-outbox-v1";
+    var EXC_KEY = "abastecimento_rep_exclusoes_v1";
+    var SEED_FLAG = "abastecimento_rep_seed_v1";
+    var SES_KEY = "mk-sessao-abastecimento";
+    var PULL_LIMIT = 1000;
+    var NET_TIMEOUT = 8000;
+    var syncState = { running: false, lastError: null };
+    var booted = true; /* o estado local já foi carregado pelo script principal */
+    var cicloCompletoOK = false;
+    /* Aparelho novo (sem estado guardado antes desta abertura): o que o
+       aplicativo mostra antes do primeiro pull pode incluir o registro
+       de 09/12/2026 criado sozinho e as configurações padrão — e nunca
+       podem subir para o banco antes do pull. Por isso o onLocalChange
+       fica travado até o primeiro pull completo (firstPullDone) num
+       aparelho sem estado guardado. A marca do registro criado sozinho
+       (SEED_FLAG) é apagada no primeiro pull completo. */
+    var hadStoredState = false;
+    try { hadStoredState = !!localStorage.getItem(KEY) && !localStorage.getItem(SEED_FLAG); } catch (e) {}
+    var firstPullDone = false;
+
+    /* ---------------- utilidades ---------------- */
+    function el(id) { try { return document.getElementById(id); } catch (e) { return null; } }
+    function nowIso() { try { return new Date().toISOString(); } catch (e) { return ""; } }
+    function lsGet(k) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch (e) { return null; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+    function hashStr(s) { var h = 5381; for (var i = 0; i < s.length; i++) { h = ((h << 5) + h + s.charCodeAt(i)) | 0; } return (h >>> 0).toString(36); }
+    function rowHash(row) { var c = {}; Object.keys(row).sort().forEach(function (k) { if (k !== "updated_at") c[k] = row[k]; }); return hashStr(JSON.stringify(c)); }
+    function numId(v) { var n = Number(v); return (v !== "" && v !== null && v !== undefined && !isNaN(n)) ? n : v; }
+    function loadExclusoes() { var l = lsGet(EXC_KEY); return Array.isArray(l) ? l : []; }
+    function saveExclusoes(l) { lsSet(EXC_KEY, l); }
+    function isTombstoned(key) {
+      var l = loadExclusoes();
+      for (var i = 0; i < l.length; i++) { if (String(l[i].itemId) === String(key)) return true; }
+      return false;
+    }
+    function sessao() {
+      try { var s = JSON.parse(localStorage.getItem(SES_KEY) || "null"); if (s && s.nome && s.exp && Date.now() < s.exp) return s; } catch (e) {}
+      return null;
+    }
+
+    /* ---------------- formato das linhas (aparelho <-> banco) ---------------- */
+    function abastToRow(d, u) {
+      return {
+        id: String(d.id), data: d.data || null, combustivel: d.combustivel || "",
+        local: d.local || "", inicial: (typeof d.inicial === "number" ? d.inicial : (parseFloat(d.inicial) || 0)),
+        total: (typeof d.total === "number" ? d.total : (parseFloat(d.total) || 0)),
+        items: Array.isArray(d.items) ? d.items.map(function (it) {
+          return { machine: it.machine || "", leitura: (typeof it.leitura === "number" ? it.leitura : (parseFloat(it.leitura) || 0)), litros: (typeof it.litros === "number" ? it.litros : (parseFloat(it.litros) || 0)), photo: it.photo || "" };
+        }) : [],
+        updated_at: u
+      };
+    }
+    function abastFromRow(r) {
+      var items = r.items;
+      if (typeof items === "string") { try { items = JSON.parse(items); } catch (e) { items = []; } }
+      if (!Array.isArray(items)) items = [];
+      return {
+        id: numId(r.id), data: r.data || "", combustivel: r.combustivel || "",
+        local: r.local || "", inicial: (typeof r.inicial === "number" ? r.inicial : (parseFloat(r.inicial) || 0)),
+        total: (typeof r.total === "number" ? r.total : (parseFloat(r.total) || 0)),
+        items: items.map(function (it) {
+          return { machine: it.machine || "", leitura: (typeof it.leitura === "number" ? it.leitura : (parseFloat(it.leitura) || 0)), litros: (typeof it.litros === "number" ? it.litros : (parseFloat(it.litros) || 0)), photo: it.photo || "" };
+        })
+      };
+    }
+    function configList() {
+      return [
+        { chave: "grupo", valor: cfg.grupo || "" },
+        { chave: "maquinas", valor: Array.isArray(cfg.maquinas) ? cfg.maquinas : [] },
+        { chave: "intervalo", valor: (typeof cfg.intervalo === "number" ? cfg.intervalo : (parseInt(cfg.intervalo) || 2)) },
+        { chave: "ultimoPedido", valor: cfg.ultimoPedido || "" }
+      ];
+    }
+    function configToRow(c, u) { return { chave: c.chave || "", valor: (c.valor === undefined ? null : c.valor), updated_at: u }; }
+    function configFromRow(r) { return { chave: r.chave || "", valor: r.valor }; }
+    function excToRow(x, u) {
+      return { id: x.id || "", sistema: "abastecimento", tipo: x.tipo || "abastecimento", resumo: x.resumo || "", item_id: String(x.itemId || ""), por_nome: x.porNome || "", por_login: x.porLogin || "", criado_em: x.data || null, updated_at: u };
+    }
+    function excFromRow(r) {
+      return { id: r.id || "", sistema: r.sistema || "abastecimento", tipo: r.tipo || "abastecimento", resumo: r.resumo || "", itemId: r.item_id || "", porNome: r.por_nome || "", porLogin: r.por_login || "", data: r.criado_em || r.updated_at || "" };
+    }
+
+    /* ---------------- tabelas (a ordem do pull importa: exp_exclusoes por
+       último, para as lápides removerem os registros depois de aplicados) */
+    var TABLES = [
+      { key: "abastecimentos", table: "ab_abastecimentos", keyCol: "id", keyField: "id",
+        list: function () { return hist || []; }, toRow: abastToRow, fromRow: abastFromRow },
+      { key: "config", table: "ab_config", keyCol: "chave", keyField: "chave",
+        list: configList, toRow: configToRow, fromRow: configFromRow },
+      { key: "exclusoes", table: "exp_exclusoes", keyCol: "id", keyField: "id",
+        list: loadExclusoes, toRow: excToRow, fromRow: excFromRow }
+    ];
+
+    /* ---------------- mapa + fila de saída ---------------- */
+    function loadMeta() { var m = lsGet(META_KEY); if (!m || typeof m !== "object") m = {}; if (!m.map) m.map = {}; return m; }
+    function saveMeta(m) { lsSet(META_KEY, m); }
+    function loadOutbox() { var o = lsGet(OUTBOX_KEY); return Array.isArray(o) ? o : []; }
+    function saveOutbox(o) { lsSet(OUTBOX_KEY, o); }
+    function enqueue(table, key, op) {
+      var o = loadOutbox();
+      o = o.filter(function (x) { return !(x.t === table && x.k === key && x.op === op); });
+      o.push({ t: table, k: key, op: op });
+      saveOutbox(o);
+    }
+    function keyOf(def, row) {
+      var v = row[def.keyField];
+      return (v === undefined || v === null) ? "" : String(v);
+    }
+
+    /* ---------------- indicador de estado ---------------- */
+    function setStatus() {
+      var s = el("abSbStatus"); if (!s) return;
+      var pend = loadOutbox().length;
+      var m = loadMeta();
+      if (syncState.running) { s.textContent = "Sincronizando com o banco de dados…"; return; }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) { s.textContent = "Sem internet — os dados estão salvos neste aparelho" + (pend ? " (" + pend + " alteração(ões) pendente(s))" : "") + " e serão enviados quando a conexão voltar."; return; }
+      if (syncState.lastError) { s.textContent = "Não foi possível sincronizar agora — salvo no aparelho" + (pend ? " (" + pend + " alteração(ões) pendente(s))" : "") + ". Tentando de novo sozinho."; return; }
+      if (pend) { s.textContent = pend + " alteração(ões) esperando para enviar ao banco de dados."; return; }
+      if (m.lastOk) { var d = new Date(m.lastOk); s.textContent = "Sincronizado com o banco de dados · " + d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) + "."; return; }
+      s.textContent = "Ainda não sincronizado com o banco de dados — salvo no aparelho.";
+    }
+
+    /* ---------------- exclusão intencional ----------------
+       Chamado pelo deleteHist() ANTES de tirar o item da lista local:
+       1) enfileira o DELETE na outbox (persiste em localStorage; o DELETE
+          vai para o banco quando voltar a internet, mesmo offline);
+       2) remove a chave do mapa de sincronização NA MESMA HORA, antes do
+          onLocalChange rodar — assim a proteção localVazio não confunde
+          a exclusão intencional com limpeza do aparelho;
+       3) registra a exclusão na lista local de exclusões, que sincroniza
+          como linha nova de exp_exclusoes (sistema "abastecimento", com
+          por_nome/por_login da sessão). O upsert dessa linha é enfileirado
+          pelo onLocalChange que roda no persist() logo depois.
+       Os caminhos de limpeza em massa (restaurar backup, limpar dados do
+       navegador) NÃO passam por aqui: a proteção localVazio continua
+       valendo para eles e o banco não é apagado. */
+    function registrarExclusao(defKey, table, key, tipo, resumo) {
+      try {
+        if (key === null || key === undefined || key === "") return;
+        var k = String(key);
+        enqueue(table, k, "delete");
+        var m = loadMeta();
+        if (m.map && m.map[defKey]) delete m.map[defKey][k];
+        saveMeta(m);
+        if (tipo) {
+          var l = loadExclusoes();
+          var s = sessao();
+          l.push({
+            id: "exc-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+            sistema: "abastecimento",
+            tipo: tipo,
+            resumo: resumo || "",
+            itemId: k,
+            porNome: s ? (s.nome || "—") : "—",
+            porLogin: s ? (s.login || "sem login") : "sem login",
+            data: nowIso()
+          });
+          saveExclusoes(l);
+        }
+      } catch (e) { /* exclusão local já aconteceu; o sync nunca pode quebrar o app */ }
+    }
+    window.__abRegistrarExclusao = registrarExclusao;
+
+    /* ---------------- detectar mudanças locais ---------------- */
+    function onLocalChange() {
+      try {
+        /* Aparelho novo sem estado guardado e sem nenhum pull completo:
+           não enfileirar nada — o registro criado sozinho e as
+           configurações padrão não podem subir. */
+        if (!hadStoredState && !firstPullDone) return;
+        /* As mudanças são enfileiradas mesmo offline: a fila fica no
+           aparelho e o flush envia quando a internet voltar. */
+        var m = loadMeta(), now = nowIso();
+        TABLES.forEach(function (def) {
+          var list = def.list();
+          var map = m.map[def.key] || (m.map[def.key] = {});
+          /* PROTEÇÃO localVazio: lista local vazia mas o mapa tem chaves
+             significa aparelho limpo/restaurado — NÃO enfileirar deletes.
+             Descarta só o registro antigo e deixa o próximo pull baixar do
+             banco de novo. */
+          var localVazio = !list.length && Object.keys(map).length;
+          if (localVazio) {
+            m.map[def.key] = {};
+            return;
+          }
+          var seen = {};
+          list.forEach(function (row) {
+            var k = keyOf(def, row);
+            if (!k) return;
+            seen[k] = true;
+            var rowOut = def.toRow(row, (map[k] && map[k].u) || now);
+            var h = rowHash(rowOut);
+            if (!map[k] || map[k].h !== h) {
+              map[k] = { h: h, u: now };
+              enqueue(def.table, k, "upsert");
+            }
+          });
+          Object.keys(map).forEach(function (k) {
+            if (!seen[k]) { delete map[k]; enqueue(def.table, k, "delete"); }
+          });
+        });
+        saveMeta(m);
+        setStatus();
+        scheduleFlush();
+      } catch (e) { /* sincronização nunca pode quebrar o aplicativo */ }
+    }
+
+    /* ---------------- rede (com timeout curto, nunca trava) ---------------- */
+    function req(url, opts) {
+      var c = null;
+      try { c = new AbortController(); } catch (e) {}
+      var timer = null;
+      if (c) { timer = setTimeout(function () { try { c.abort(); } catch (e) {} }, NET_TIMEOUT); }
+      var o = opts || {};
+      o.headers = o.headers || {};
+      o.headers.apikey = SB_KEY;
+      o.headers.Authorization = "Bearer " + SB_KEY;
+      if (c) o.signal = c.signal;
+      return fetch(url, o).then(function (r) { if (timer) clearTimeout(timer); return r; }, function (err) { if (timer) clearTimeout(timer); throw err; });
+    }
+    function tableDef(table) { for (var i = 0; i < TABLES.length; i++) { if (TABLES[i].table === table) return TABLES[i]; } return null; }
+    function findLocal(def, key) {
+      var list = def.list();
+      for (var i = 0; i < list.length; i++) { if (keyOf(def, list[i]) === key) return list[i]; }
+      return null;
+    }
+
+    /* Envia a fila de saída, um por vez. Se qualquer envio falhar, para e
+       deixa o restante para a próxima tentativa. */
+    function flushOutbox() {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve(false);
+      var o = loadOutbox();
+      if (!o.length) return Promise.resolve(true);
+      /* mesma linha várias vezes: só a última operação vale */
+      var dedup = {}, order = [];
+      o.forEach(function (x) { var k = x.t + "|" + x.k; if (!dedup[k]) order.push(k); dedup[k] = x; });
+      var items = order.map(function (k) { return dedup[k]; });
+      var chain = Promise.resolve(true);
+      items.forEach(function (entry) {
+        chain = chain.then(function (ok) {
+          if (!ok) return false;
+          var def = tableDef(entry.t);
+          if (!def) return true;
+          if (entry.op === "delete") {
+            var url = SB_URL + "/rest/v1/" + entry.t + "?" + def.keyCol + "=eq." + encodeURIComponent(entry.k);
+            return req(url, { method: "DELETE", headers: { Prefer: "return=minimal" } }).then(function (r) {
+              if (r.ok || r.status === 404) { removeFromOutbox(entry); return true; }
+              return false;
+            }, function () { return false; });
+          }
+          var item = findLocal(def, entry.k);
+          if (!item) { removeFromOutbox(entry); return true; } /* apagado depois de enfileirar */
+          var m = loadMeta();
+          var u = (m.map[def.key] && m.map[def.key][entry.k] && m.map[def.key][entry.k].u) || nowIso();
+          var row = def.toRow(item, u);
+          var url2 = SB_URL + "/rest/v1/" + entry.t + "?on_conflict=" + def.keyCol;
+          return req(url2, { method: "POST", headers: { "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=minimal" }, body: JSON.stringify(row) }).then(function (r) {
+            if (r.ok) { removeFromOutbox(entry); return true; }
+            return false;
+          }, function () { return false; });
+        });
+      });
+      return chain;
+    }
+    function removeFromOutbox(entry) {
+      var o = loadOutbox().filter(function (x) { return !(x.t === entry.t && x.k === entry.k && x.op === entry.op); });
+      saveOutbox(o);
+    }
+
+    /* ---------------- baixar e mesclar (vale a mais recente) ---------------- */
+    function pullAll() {
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return Promise.resolve(false);
+      var chain = Promise.resolve(true);
+      var changed = false;
+      var todasOK = true; /* só vira false se alguma tabela falhar neste pull */
+      TABLES.forEach(function (def) {
+        chain = chain.then(function () {
+          return req(SB_URL + "/rest/v1/" + def.table + "?select=*&limit=" + PULL_LIMIT, { method: "GET" }).then(function (r) {
+            if (!r.ok) { todasOK = false; return; }
+            return r.json().then(function (rows) {
+              if (!Array.isArray(rows)) { todasOK = false; return; }
+              var m = loadMeta();
+              if (!m.map[def.key]) m.map[def.key] = {};
+              rows.forEach(function (rrow) {
+                /* exp_exclusoes é compartilhada com o Controle de
+                   Experiência: aqui só valem as linhas do Abastecimento.
+                   As outras são ignoradas (nem entram no mapa). */
+                if (def.key === "exclusoes" && rrow.sistema !== "abastecimento") return;
+                var local = def.fromRow(rrow);
+                var k = keyOf(def, local);
+                if (!k) return;
+                var remoteU = rrow.updated_at || "";
+                var meta = m.map[def.key][k];
+                if (!meta || (remoteU && (!meta.u || remoteU > meta.u))) {
+                  var res = applyRemoteRow(def, local);
+                  if (res === false) return; /* lápide: não aplica nem marca */
+                  m.map[def.key][k] = { h: rowHash(def.toRow(local, remoteU)), u: remoteU || (meta && meta.u) || "" };
+                  changed = true;
+                }
+              });
+              /* Limpeza de cópias velhas: se um abastecimento que este
+                 aparelho já tinha foi apagado do banco por outro aparelho,
+                 ele sai daqui também — senão, ao editar a cópia velha, o
+                 upsert o ressuscitaria no banco. Proteções (não mexer sem
+                 pensar): só depois de um ciclo completo bem-sucedido;
+                 nunca o registro de exclusões (só-crescente) nem a config
+                 (chaves fixas, derivadas do aplicativo); só quando o pull
+                 trouxe a tabela inteira (menos de 1000 linhas); só itens
+                 cuja chave está no mapa e sem alteração pendente na outbox;
+                 a remoção é só local, sem enfileirar DELETE. */
+              try {
+                if (cicloCompletoOK && def.key === "abastecimentos" && rows.length < PULL_LIMIT) {
+                  var remoto = {};
+                  rows.forEach(function (rrow) { remoto[String(rrow[def.keyCol])] = true; });
+                  var mapa = m.map[def.key] || {};
+                  var pendentes = {};
+                  loadOutbox().forEach(function (x) { pendentes[x.t + "|" + x.k] = true; });
+                  def.list().slice().forEach(function (item) {
+                    var k = keyOf(def, item);
+                    if (mapa[k] && !remoto[k] && !pendentes[def.table + "|" + k]) {
+                      removeLocalRow(def, k);
+                      delete m.map[def.key][k];
+                      changed = true;
+                    }
+                  });
+                }
+              } catch (e) { /* a limpeza nunca pode quebrar o pull */ }
+              saveMeta(m);
+            }, function () { todasOK = false; });
+          }, function () { todasOK = false; });
+        });
+      });
+      return chain.then(function () {
+        if (todasOK) {
+          cicloCompletoOK = true; firstPullDone = true;
+          try { localStorage.removeItem(SEED_FLAG); } catch (e) {}
+          /* Depois de um pull bem-sucedido, enfileira o que estava só
+             neste aparelho — mesmo quando o pull não mudou nada (ex.:
+             aparelho novo com o banco vazio: o registro criado sozinho
+             só sobe agora, depois de saber que o banco não tem nada).
+             Sem isso, os dados locais só subiriam na próxima gravação. */
+          try { onLocalChange(); } catch (e) {}
+        }
+        if (changed) {
+          /* Depois de baixar, enfileira o que estava só neste aparelho
+             (ex.: registro criado offline num aparelho novo) — o flush da
+             próxima tentativa envia. */
+          try { _abRawPersist(); renderHist(); } catch (e) {}
+        }
+        var m = loadMeta(); m.lastPull = nowIso(); saveMeta(m);
+        return todasOK;
+      });
+    }
+    /* Devolve false quando a linha remota NÃO deve ser aplicada nem marcada
+       no mapa (registro com lápide de exclusão). */
+    function applyRemoteRow(def, local) {
+      if (def.key === "abastecimentos") {
+        var k = keyOf(def, local);
+        if (isTombstoned(k)) return false;
+        var i = -1;
+        for (var q = 0; q < hist.length; q++) { if (String(hist[q].id) === k) { i = q; break; } }
+        if (i >= 0) hist[i] = local; else hist.push(local);
+        return true;
+      }
+      if (def.key === "config") {
+        var antes = { maquinas: (cfg.maquinas || []).join("|"), intervalo: cfg.intervalo, ultimoPedido: cfg.ultimoPedido };
+        if (local.chave === "grupo") cfg.grupo = (local.valor === undefined || local.valor === null) ? (cfg.grupo || "") : String(local.valor);
+        else if (local.chave === "maquinas" && Array.isArray(local.valor)) cfg.maquinas = local.valor;
+        else if (local.chave === "intervalo") cfg.intervalo = (typeof local.valor === "number" ? local.valor : (parseInt(local.valor) || cfg.intervalo || 2));
+        else if (local.chave === "ultimoPedido") cfg.ultimoPedido = (local.valor === undefined || local.valor === null) ? (cfg.ultimoPedido || "") : String(local.valor);
+        else return true;
+        try { localStorage.setItem(CFGKEY, JSON.stringify(cfg)); } catch (e) {}
+        try {
+          var viewCfg = el("viewCfg");
+          if (viewCfg && viewCfg.classList && viewCfg.classList.contains("hidden") && typeof loadCfgForm === "function") loadCfgForm();
+        } catch (e) {}
+        try {
+          if ((cfg.maquinas || []).join("|") !== antes.maquinas && typeof renderSteps === "function") renderSteps();
+        } catch (e) {}
+        try {
+          if ((cfg.intervalo !== antes.intervalo || cfg.ultimoPedido !== antes.ultimoPedido) && typeof renderPedidoAlert === "function") renderPedidoAlert();
+        } catch (e) {}
+        return true;
+      }
+      if (def.key === "exclusoes") {
+        /* a exclusão propaga: tira o registro da lista local (lápide) */
+        var l = loadExclusoes();
+        var existe = false;
+        for (var x = 0; x < l.length; x++) { if (l[x].id === local.id) { existe = true; break; } }
+        if (!existe) { l.push(local); saveExclusoes(l); }
+        if (local.itemId) {
+          var hi = -1;
+          for (var h = 0; h < hist.length; h++) { if (String(hist[h].id) === String(local.itemId)) { hi = h; break; } }
+          if (hi >= 0) hist.splice(hi, 1);
+        }
+        return true;
+      }
+      return true;
+    }
+    /* Espelho do applyRemoteRow, para a limpeza de cópias velhas no pull:
+       tira do estado local o item com a chave, sem tocar no banco. */
+    function removeLocalRow(def, key) {
+      if (def.key === "abastecimentos") {
+        for (var i = 0; i < hist.length; i++) { if (String(hist[i].id) === key) { hist.splice(i, 1); return; } }
+      }
+    }
+
+    /* ---------------- ciclo completo ---------------- */
+    var flushTimer = null;
+    function scheduleFlush() {
+      if (flushTimer) return;
+      flushTimer = setTimeout(function () { flushTimer = null; cycle(false); }, 2000);
+    }
+    function cycle(manual) {
+      if (syncState.running) return;
+      if (!booted) { setStatus(); return; }
+      if (typeof navigator !== "undefined" && navigator.onLine === false) { setStatus(); return; }
+      syncState.running = true; setStatus();
+      flushOutbox().then(function (flushed) {
+        if (!flushed) { syncState.running = false; syncState.lastError = nowIso(); setStatus(); return; }
+        return pullAll().then(function (pullOK) {
+          syncState.running = false; syncState.lastError = null;
+          if (pullOK) cicloCompletoOK = true;
+          var m = loadMeta(); m.lastOk = nowIso(); saveMeta(m);
+          setStatus();
+        });
+      }).catch(function () {
+        syncState.running = false; syncState.lastError = nowIso(); setStatus();
+      });
+      if (manual) { /* o botão só dispara o ciclo; o texto do indicador mostra o resultado */ }
+    }
+    window.__abSbCycle = cycle;
+
+    /* ---------------- ligar tudo sem tocar no resto do aplicativo ---------------- */
+    var _abRawPersist = persist; /* guardar o persist original */
+    window.persist = function () { _abRawPersist(); onLocalChange(); };
+    if (typeof saveCfg === "function") {
+      var _abRawSaveCfg = saveCfg;
+      window.saveCfg = function () { var r = _abRawSaveCfg.apply(null, arguments); onLocalChange(); return r; };
+    }
+    if (typeof sendOrder === "function") {
+      var _abRawSendOrder = sendOrder;
+      window.sendOrder = function () { var r = _abRawSendOrder.apply(null, arguments); onLocalChange(); return r; };
+    }
+    if (typeof importJson === "function") {
+      var _abRawImportJson = importJson;
+      window.importJson = function () { var r = _abRawImportJson.apply(null, arguments); onLocalChange(); return r; };
+    }
+    /* Gancho de teste (Node + vm): não afeta o aplicativo. */
+    window.__abSbTest = {
+      TABLES: TABLES, loadMeta: loadMeta, loadOutbox: loadOutbox,
+      loadExclusoes: loadExclusoes, onLocalChange: onLocalChange,
+      flushOutbox: flushOutbox, pullAll: pullAll, cycle: cycle,
+      registrar: registrarExclusao, setStatus: setStatus,
+      getBooted: function () { return booted; },
+      getCicloCompletoOK: function () { return cicloCompletoOK; },
+      getHadStoredState: function () { return hadStoredState; },
+      getFirstPullDone: function () { return firstPullDone; }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", function () { cycle(false); });
+      window.addEventListener("offline", function () { setStatus(); });
+      document.addEventListener("visibilitychange", function () { if (!document.hidden) cycle(false); });
+    }
+    setInterval(function () { cycle(false); }, 60000);
+    setStatus();
+    onLocalChange(); /* primeira passada: enfileira o que já existe no aparelho (só se já tinha estado guardado) */
+    setTimeout(function () { cycle(false); }, 2500);
+  } catch (e) { /* a sincronização nunca pode quebrar o aplicativo */ }
+})();
 </script>
 <!-- Desenvolvido por Claudinho Maceió | Crédito do desenvolvedor registrado no código -->
 <footer id="mk-dev-credit" style="text-align:center;padding:14px 10px 22px;font-size:12px;opacity:.75">Desenvolvido por <b>Claudinho Maceió</b></footer>
