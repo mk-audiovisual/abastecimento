@@ -284,21 +284,21 @@ try{obs=new MutationObserver(function(){tentar()});
 <div id="mk-gate" role="dialog" aria-label="Acesso restrito">
   <div class="mk-box" id="mk-gate-check">
     <div class="mk-logo">🔒</div>
-    <div><span class="mk-version" title="Versão do sistema">v21</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v22</span></div>
     <h1>Verificando acesso...</h1>
     <div class="mk-spin"></div>
     <p>Um momento, conferindo com a Central.</p>
   </div>
   <div class="mk-box" id="mk-gate-locked" style="display:none">
     <div class="mk-logo">⛔</div>
-    <div><span class="mk-version" title="Versão do sistema">v21</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v22</span></div>
     <h1>Sistema travado</h1>
     <p>Este sistema foi travado pelo administrador. Fale com o Claudinho para liberar o acesso.</p>
     <button class="mk-sair" type="button" onclick="sairEAtualizar()">🚪 Sair / atualizar</button>
   </div>
   <div class="mk-box" id="mk-gate-login" style="display:none">
     <div class="mk-logo">🔐</div>
-    <div><span class="mk-version" title="Versão do sistema">v21</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v22</span></div>
     <h1>Entrar no sistema</h1>
     <p>Digite seu login e sua senha para continuar.</p>
     <input id="mk-gate-user" type="text" placeholder="Login" autocomplete="username" autocapitalize="off">
@@ -1772,11 +1772,11 @@ if("serviceWorker" in navigator){
       var s = el("abSbStatus"); if (!s) return;
       var pend = loadOutbox().length;
       var m = loadMeta();
-      if (syncState.running) { s.textContent = "Sincronizando com o banco de dados…"; return; }
+      if (syncState.running && !(m.lastOk && !pend)) { s.textContent = "Sincronizando com o banco de dados…"; return; }
       if (typeof navigator !== "undefined" && navigator.onLine === false) { s.textContent = "Sem internet — os dados estão salvos neste aparelho" + (pend ? " (" + pend + " alteração(ões) pendente(s))" : "") + " e serão enviados quando a conexão voltar."; return; }
       if (syncState.lastError) { s.textContent = "Não foi possível sincronizar agora — salvo no aparelho" + (pend ? " (" + pend + " alteração(ões) pendente(s))" : "") + ". Tentando de novo sozinho."; return; }
       if (pend) { s.textContent = pend + " alteração(ões) esperando para enviar ao banco de dados."; return; }
-      if (m.lastOk) { var d = new Date(m.lastOk); s.textContent = "Sincronizado com o banco de dados · " + d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) + "."; return; }
+      if (m.lastOk) { var d = new Date(m.lastOk); s.textContent = "Sincronizado com o banco de dados · " + d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }) + "."; return; }
       s.textContent = "Ainda não sincronizado com o banco de dados — salvo no aparelho.";
     }
 
@@ -1941,6 +1941,8 @@ if("serviceWorker" in navigator){
               if (!Array.isArray(rows)) { todasOK = false; return; }
               var m = loadMeta();
               if (!m.map[def.key]) m.map[def.key] = {};
+              var pendentesPull = {};
+              loadOutbox().forEach(function (x) { pendentesPull[x.t + "|" + x.k] = true; });
               rows.forEach(function (rrow) {
                 /* exp_exclusoes é compartilhada com o Controle de
                    Experiência: aqui só valem as linhas do Abastecimento.
@@ -1949,6 +1951,10 @@ if("serviceWorker" in navigator){
                 var local = def.fromRow(rrow);
                 var k = keyOf(def, local);
                 if (!k) return;
+                /* Pendente local vence o pull: sem isto, uma edicao feita
+                   durante o ciclo (ou nao enviada) era sobrescrita pelo
+                   remoto e o valor velho acabava subindo na outbox. */
+                if (pendentesPull[def.table + "|" + k]) return;
                 var remoteU = rrow.updated_at || "";
                 var meta = m.map[def.key][k];
                 if (!meta || (remoteU && (!meta.u || remoteU > meta.u))) {
@@ -2071,21 +2077,26 @@ if("serviceWorker" in navigator){
       if (flushTimer) return;
       flushTimer = setTimeout(function () { flushTimer = null; cycle(false); }, 2000);
     }
+    var cycleQueued = false;
     function cycle(manual) {
-      if (syncState.running) return;
+      if (syncState.running) { cycleQueued = true; return; }
       if (!booted) { setStatus(); return; }
       if (typeof navigator !== "undefined" && navigator.onLine === false) { setStatus(); return; }
       syncState.running = true; setStatus();
+      function fimCycle() {
+        syncState.running = false; setStatus();
+        if (cycleQueued) { cycleQueued = false; setTimeout(function () { cycle(false); }, 300); }
+      }
       flushOutbox().then(function (flushed) {
-        if (!flushed) { syncState.running = false; syncState.lastError = nowIso(); setStatus(); return; }
+        if (!flushed) { syncState.lastError = nowIso(); fimCycle(); return; }
         return pullAll().then(function (pullOK) {
-          syncState.running = false; syncState.lastError = null;
+          syncState.lastError = null;
           if (pullOK) cicloCompletoOK = true;
           var m = loadMeta(); m.lastOk = nowIso(); saveMeta(m);
-          setStatus();
+          fimCycle();
         });
       }).catch(function () {
-        syncState.running = false; syncState.lastError = nowIso(); setStatus();
+        syncState.lastError = nowIso(); fimCycle();
       });
       if (manual) { /* o botão só dispara o ciclo; o texto do indicador mostra o resultado */ }
     }
@@ -2120,9 +2131,13 @@ if("serviceWorker" in navigator){
     if (typeof window !== "undefined") {
       window.addEventListener("online", function () { cycle(false); });
       window.addEventListener("offline", function () { setStatus(); });
+      window.addEventListener("focus", function () { cycle(false); });
+      window.addEventListener("pageshow", function () { cycle(false); });
       document.addEventListener("visibilitychange", function () { if (!document.hidden) cycle(false); });
     }
-    setInterval(function () { cycle(false); }, 60000);
+    /* Tempo real: confere o banco a cada 4 s com a tela visivel; dado de
+       outro aparelho aparece sozinho, sem recarregar. */
+    setInterval(function () { if (!document.hidden) cycle(false); }, 4000);
     setStatus();
     onLocalChange(); /* primeira passada: enfileira o que já existe no aparelho (só se já tinha estado guardado) */
     setTimeout(function () { cycle(false); }, 2500);
