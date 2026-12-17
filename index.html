@@ -217,21 +217,21 @@ td.num, th.num { text-align: right; }
 <div id="mk-gate" role="dialog" aria-label="Acesso restrito">
   <div class="mk-box" id="mk-gate-check">
     <div class="mk-logo">🔒</div>
-    <div><span class="mk-version" title="Versão do sistema">v17</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v18</span></div>
     <h1>Verificando acesso...</h1>
     <div class="mk-spin"></div>
     <p>Um momento, conferindo com a Central.</p>
   </div>
   <div class="mk-box" id="mk-gate-locked" style="display:none">
     <div class="mk-logo">⛔</div>
-    <div><span class="mk-version" title="Versão do sistema">v17</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v18</span></div>
     <h1>Sistema travado</h1>
     <p>Este sistema foi travado pelo administrador. Fale com o Claudinho para liberar o acesso.</p>
     <button class="mk-sair" type="button" onclick="sairEAtualizar()">🚪 Sair / atualizar</button>
   </div>
   <div class="mk-box" id="mk-gate-login" style="display:none">
     <div class="mk-logo">🔐</div>
-    <div><span class="mk-version" title="Versão do sistema">v17</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v18</span></div>
     <h1>Entrar no sistema</h1>
     <p>Digite seu login e sua senha para continuar.</p>
     <input id="mk-gate-user" type="text" placeholder="Login" autocomplete="username" autocapitalize="off">
@@ -2153,5 +2153,7 @@ if("serviceWorker" in navigator){
   else { window.addEventListener("load", function(){ log("abriu"); }); }
 })();
 </script>
+<script>window.MK_FACE_AUTH={system:"abastecimento",systemName:"Abastecimento",alwaysShow:true}</script>
+<script src="mk-face-auth.js" defer></script>
 </body>
 </html>
