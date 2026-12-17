@@ -284,21 +284,21 @@ try{obs=new MutationObserver(function(){tentar()});
 <div id="mk-gate" role="dialog" aria-label="Acesso restrito">
   <div class="mk-box" id="mk-gate-check">
     <div class="mk-logo">🔒</div>
-    <div><span class="mk-version" title="Versão do sistema">v23</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v24</span></div>
     <h1>Verificando acesso...</h1>
     <div class="mk-spin"></div>
     <p>Um momento, conferindo com a Central.</p>
   </div>
   <div class="mk-box" id="mk-gate-locked" style="display:none">
     <div class="mk-logo">⛔</div>
-    <div><span class="mk-version" title="Versão do sistema">v23</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v24</span></div>
     <h1>Sistema travado</h1>
     <p>Este sistema foi travado pelo administrador. Fale com o Claudinho para liberar o acesso.</p>
     <button class="mk-sair" type="button" onclick="sairEAtualizar()">🚪 Sair / atualizar</button>
   </div>
   <div class="mk-box" id="mk-gate-login" style="display:none">
     <div class="mk-logo">🔐</div>
-    <div><span class="mk-version" title="Versão do sistema">v23</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v24</span></div>
     <h1>Entrar no sistema</h1>
     <p>Digite seu login e sua senha para continuar.</p>
     <input id="mk-gate-user" type="text" placeholder="Login" autocomplete="username" autocapitalize="off">
@@ -310,7 +310,7 @@ try{obs=new MutationObserver(function(){tentar()});
   </div>
   <div class="mk-box" id="mk-gate-forgot" style="display:none">
     <div class="mk-logo">🔑</div>
-    <div><span class="mk-version" title="Versão do sistema">v23</span></div>
+    <div><span class="mk-version" title="Versão do sistema">v24</span></div>
     <h1>Esqueci a senha</h1>
     <p>Digite seu login e uma nova senha. O administrador precisa aprovar na Central.</p>
     <input id="mk-gate-fuser" type="text" placeholder="Login" autocomplete="username" autocapitalize="off">
@@ -600,7 +600,7 @@ function sairEAtualizar(){
 </script>
 <header>
   <div class="header-top">
-    <h1>Abastecimento — REP <span class="version-badge" title="Versão do sistema">v23</span></h1>
+    <h1>Abastecimento — REP <span class="version-badge" title="Versão do sistema">v24</span></h1>
     <button type="button" class="btn-tutorial" id="mkTutorialBtn" aria-haspopup="dialog" title="Tutorial em vídeo">▶ Aprenda comigo</button>
     <button type="button" class="btn-sair" onclick="sairEAtualizar()">🚪 Sair / atualizar</button>
   </div>
@@ -2235,7 +2235,7 @@ if("serviceWorker" in navigator){
   else { window.addEventListener("load", function(){ log("abriu"); }); }
 })();
 </script>
-<script>window.MK_FACE_AUTH={system:"abastecimento",systemName:"Abastecimento",alwaysShow:true}</script>
+<script>window.MK_FACE_AUTH={system:"abastecimento",systemName:"Abastecimento",alwaysShow:false}</script>
 <script src="mk-face-auth.js" defer></script>
 </body>
 </html>
